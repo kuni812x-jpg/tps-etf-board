@@ -40,6 +40,13 @@ PAIRS = [
     ("709A", "不動産", "1633", "不動産"),
 ]
 
+# 確認用: 既に上場している右側のETF(1617〜1633)を、そのまま売買対象にする
+TEST_PAIRS, _seen = [], set()
+for _, _, _pc, _pn in PAIRS:
+    if _pc not in _seen:
+        _seen.add(_pc)
+        TEST_PAIRS.append((_pc, _pn, _pc, _pn))
+
 CUM = {1: 10, 2: 30, 3: 60, 4: 100}  # 累計の買い比率(%)
 ADD = {2: 20, 3: 30, 4: 40}          # 追加買いの段階ごとの比率(%)
 ORDER = {"sell": 0, "add": 1, "new": 2, "reach": 3, "wait": 4, "skip": 5, "nodata": 6}
@@ -239,21 +246,28 @@ CSS = """
 def main():
     st.set_page_config(page_title="TPS監視ボード", page_icon="📊", layout="centered")
     st.markdown(CSS, unsafe_allow_html=True)
+    try:
+        test_mode = st.query_params.get("test") == "1"
+    except Exception:
+        test_mode = False
+    pairs = TEST_PAIRS if test_mode else PAIRS
     st.title("TPS監視ボード")
     st.caption("2期RSIが2日連続で25未満で新規買い、70以上で売却。200日線はプロキシETFで判定(確定終値のみ)")
+    if test_mode:
+        st.warning("確認用モード: 上場済みの既存ETF(1617〜1633)を売買対象にして、動作を確認しています。")
 
     if st.button("最新データ更新", use_container_width=True):
         fetch_all.clear()
         st.rerun()
 
-    symbols = tuple(sorted({f"{p[0]}.T" for p in PAIRS} | {f"{p[2]}.T" for p in PAIRS}))
+    symbols = tuple(sorted({f"{p[0]}.T" for p in pairs} | {f"{p[2]}.T" for p in pairs}))
     with st.spinner("データ取得中…"):
         raw = fetch_all(symbols)
     if not raw:
         fetch_all.clear()  # 全滅のときは結果を保持しない
     data = drop_provisional(raw)
 
-    results = [analyze(p, data) for p in PAIRS]
+    results = [analyze(p, data) for p in pairs]
     dates = [r["last_date"] for r in results if r["last_date"] is not None]
     if dates:
         d = max(dates)
@@ -271,7 +285,7 @@ def main():
     else:
         st.markdown("本日のシグナルなし")
 
-    st.subheader("全20銘柄 TPS監視ボード")
+    st.subheader(f"全{len(pairs)}銘柄 TPS監視ボード")
     for r in sorted(results, key=lambda r: ORDER[r["kind"]]):  # 同じ状態内は元の順
         st.markdown(card_html(r), unsafe_allow_html=True)
 
