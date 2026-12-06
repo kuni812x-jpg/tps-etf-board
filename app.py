@@ -1,0 +1,280 @@
+# -*- coding: utf-8 -*-
+"""TPS監視ボード(日本株ETF 20銘柄)
+
+ルール(ノートより)
+  ① プロキシETFの終値が200日SMAより上(OK)
+  ② 銘柄の2期RSIが2営業日連続で25未満 → 10%買い(新規)
+  ③〜⑤ 終値が直近の理論買値を下回ったら 20% → 30% → 40% 追加買い
+  ⑥ 2期RSIが70以上で売り(サイクル完了)
+上場日から日足を順に回し、ルール通りに売買した場合の理論買値を自動で復元する。
+"""
+from datetime import datetime, time as dtime
+from zoneinfo import ZoneInfo
+
+import numpy as np
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+
+# (売買コード, 名称, プロキシコード, プロキシ名称)
+PAIRS = [
+    ("690A", "食品・飲料", "1617", "食品"),
+    ("691A", "エネルギー・資源", "1618", "エネルギー資源"),
+    ("692A", "建設", "1619", "建設・資材"),
+    ("693A", "化学・素材・ガラス", "1620", "素材・化学"),
+    ("694A", "医薬品", "1621", "医薬品"),
+    ("695A", "自動車", "1622", "自動車・輸送機"),
+    ("696A", "鉄鋼・非鉄金属", "1623", "鉄鋼・非鉄"),
+    ("697A", "産業機械", "1624", "機械"),
+    ("698A", "重機・造船", "1624", "機械"),
+    ("699A", "電子部品・精密機器", "1625", "電機・精密"),
+    ("700A", "半導体", "1625", "電機・精密"),
+    ("701A", "情報通信・サービス", "1626", "情報通信・サービスその他"),
+    ("702A", "ゲーム・エンタメ", "1626", "情報通信・サービスその他"),
+    ("703A", "電気・ガス", "1627", "電力・ガス"),
+    ("704A", "運輸・物流", "1628", "運輸・物流"),
+    ("705A", "総合商社・卸売", "1629", "商社・卸売"),
+    ("706A", "小売", "1630", "小売"),
+    ("707A", "都市銀行", "1631", "銀行"),
+    ("708A", "保険・証券・その他金融", "1632", "金融(除く銀行)"),
+    ("709A", "不動産", "1633", "不動産"),
+]
+
+CUM = {1: 10, 2: 30, 3: 60, 4: 100}  # 累計の買い比率(%)
+ADD = {2: 20, 3: 30, 4: 40}          # 追加買いの段階ごとの比率(%)
+ORDER = {"sell": 0, "add": 1, "new": 2, "reach": 3, "wait": 4, "skip": 5, "nodata": 6}
+ICON = {"sell": "🔴", "add": "🟢", "new": "🟢", "reach": "🟡",
+        "wait": "⚪", "skip": "⬜", "nodata": "⬜"}
+BAR = {"sell": "#e53935", "add": "#43a047", "new": "#43a047", "reach": "#fbc02d",
+       "wait": "#b0bec5", "skip": "#757575", "nodata": "#757575"}
+JST = ZoneInfo("Asia/Tokyo")
+
+
+# ---------------------------------------------------------------- 計算
+def rsi2(close: pd.Series) -> pd.Series:
+    """2期RSI(Wilder平滑化。TradingViewと同じ ewm(alpha=1/2, adjust=False))"""
+    d = close.diff()
+    gain = d.clip(lower=0)
+    loss = (-d).clip(lower=0)
+    ag = gain.ewm(alpha=0.5, adjust=False).mean()
+    al = loss.ewm(alpha=0.5, adjust=False).mean()
+    out = 100 - 100 / (1 + ag / al)
+    out = out.where(al != 0, 100.0)
+    out = out.where(~((ag == 0) & (al == 0)), 50.0)
+    out[ag.isna() | al.isna()] = np.nan
+    return out
+
+
+def simulate(close: pd.Series, rsi: pd.Series, ok: pd.Series) -> dict:
+    """上場日から順にルールを適用し、最終日の状態を返す"""
+    ref, stage, cnt = None, 0, 0
+    res = {"kind": "wait", "text": "待機", "ref": None, "cum": 0}
+    for i in range(len(close)):
+        c, r, o = float(close.iloc[i]), rsi.iloc[i], bool(ok.iloc[i])
+        if stage > 0:
+            if r >= 70:  # 売却が最優先
+                res = {"kind": "sell", "text": "売却 (RSI≥70)", "ref": ref, "cum": CUM[stage]}
+                ref, stage, cnt = None, 0, 0
+            elif stage < 4 and c < ref:
+                stage += 1
+                ref = c
+                res = {"kind": "add", "text": f"追加買い (+{ADD[stage]}%)", "ref": ref, "cum": CUM[stage]}
+            elif stage == 4:
+                res = {"kind": "wait", "text": "待機 (満額・売却待ち)", "ref": ref, "cum": CUM[stage]}
+            else:
+                res = {"kind": "wait", "text": "待機 (基準値より上)", "ref": ref, "cum": CUM[stage]}
+        else:
+            cnt = cnt + 1 if r < 25 else 0
+            if not o:
+                res = {"kind": "skip", "text": "見送り (SMA200 NG)", "ref": None, "cum": 0}
+            elif cnt >= 2:
+                stage, ref = 1, c
+                res = {"kind": "new", "text": "新規買い (10%)", "ref": ref, "cum": CUM[1]}
+            elif cnt == 1:
+                res = {"kind": "reach", "text": "リーチ (1日目25割れ)", "ref": None, "cum": 0}
+            else:
+                res = {"kind": "wait", "text": "待機", "ref": None, "cum": 0}
+    return res
+
+
+def analyze(pair, data: dict) -> dict:
+    code, name, pcode, pname = pair
+    out = {"code": code, "name": name, "pcode": pcode, "pname": pname,
+           "kind": "nodata", "text": "データなし", "prox": "-", "last_date": None}
+    try:
+        c = data.get(f"{code}.T")
+        if c is None or len(c) < 3:
+            return out
+        p = data.get(f"{pcode}.T")
+        rsi = rsi2(c)
+
+        prox = "-"
+        if p is not None and len(p) >= 2:
+            sma = p.rolling(200).mean()
+            okp = (p > sma) & sma.notna()
+            ok = okp.reindex(c.index, method="ffill").fillna(False).astype(bool)
+            if pd.notna(sma.iloc[-1]):
+                prox = "OK" if bool(okp.iloc[-1]) else "NG"
+            prsi = rsi2(p)
+            out["prsi_prev"], out["prsi_last"] = prsi.iloc[-2], prsi.iloc[-1]
+        else:
+            ok = pd.Series(False, index=c.index)
+            out["prsi_prev"] = out["prsi_last"] = np.nan
+
+        res = simulate(c, rsi, ok)
+        if res["kind"] == "skip" and prox == "-":
+            res["text"] = "見送り (200日線データなし)"
+        price = float(c.iloc[-1])
+        dev = None if not res["ref"] else (price / res["ref"] - 1) * 100
+        out.update(res)
+        out.update({"prox": prox, "price": price, "dev": dev,
+                    "rsi_prev": rsi.iloc[-2], "rsi_last": rsi.iloc[-1],
+                    "last_date": c.index[-1]})
+    except Exception:
+        out.update({"kind": "nodata", "text": "データなし", "last_date": None})
+    return out
+
+
+# ---------------------------------------------------------------- データ取得
+@st.cache_data(ttl=1800, show_spinner=False)
+def fetch_all(symbols: tuple) -> dict:
+    """日足の終値(分割調整のみ・配当調整なし)を取得。取れない銘柄は含めない"""
+    df = None
+    try:
+        df = yf.download(list(symbols), period="max", interval="1d",
+                         auto_adjust=False, group_by="ticker",
+                         threads=True, progress=False)
+    except Exception:
+        df = None
+    out = {}
+    for s in symbols:
+        ser = None
+        try:
+            if df is not None and s in df.columns.get_level_values(0):
+                ser = df[s]["Close"].dropna()
+        except Exception:
+            ser = None
+        if ser is None or len(ser) == 0:
+            try:
+                ser = yf.Ticker(s).history(period="max", auto_adjust=False)["Close"].dropna()
+            except Exception:
+                ser = None
+        if ser is not None and len(ser) > 0:
+            idx = pd.to_datetime(ser.index)
+            if idx.tz is not None:
+                idx = idx.tz_localize(None)
+            ser = ser.astype(float)
+            ser.index = idx.normalize()
+            ser = ser[~ser.index.duplicated(keep="last")].sort_index()
+            out[s] = ser
+    return out
+
+
+def drop_provisional(data: dict) -> dict:
+    """場中は当日の未確定の足を除き、確定した終値だけを使う"""
+    now = datetime.now(JST)
+    if now.weekday() < 5 and now.time() < dtime(15, 35):
+        today = pd.Timestamp(now.date())
+        return {k: v[v.index < today] for k, v in data.items()}
+    return data
+
+
+# ---------------------------------------------------------------- 表示
+def fmt_price(x) -> str:
+    if x is None or pd.isna(x):
+        return "-"
+    return f"{x:,.0f}円" if abs(x - round(x)) < 1e-9 else f"{x:,.1f}円"
+
+
+def rsi_html(prev, last) -> str:
+    if pd.isna(prev) or pd.isna(last):
+        return "-"
+    if last >= 70:
+        tail = f'<span style="color:#1e88e5;font-weight:700">🔺 {last:.1f}</span>'
+    elif last < 25:
+        tail = f'<span style="color:#e53935;font-weight:700">🔻 {last:.1f}</span>'
+    else:
+        tail = f"{last:.1f}"
+    return f"{prev:.1f} → {tail}"
+
+
+def card_html(r: dict) -> str:
+    kind = r["kind"]
+    status = f'{ICON[kind]} {r["text"]}'
+    if kind == "nodata":
+        rows = [("200日線", f'{r["pcode"]} {r["pname"]} (-)'), ("銘柄RSI(2)", "-"),
+                ("プロキシRSI(2)", "-"), ("現在値 (理論買値)", "-"), ("判定", status)]
+    else:
+        ref = r.get("ref")
+        if ref:
+            dev = r.get("dev")
+            price_txt = f'{fmt_price(r["price"])} ({fmt_price(ref)}) {dev:+.1f}%'
+        else:
+            price_txt = f'{fmt_price(r["price"])} (-)'
+        if r.get("cum"):
+            status += f' 累計{r["cum"]}%'
+        rows = [("200日線", f'{r["pcode"]} {r["pname"]} ({r["prox"]})'),
+                ("銘柄RSI(2)", rsi_html(r["rsi_prev"], r["rsi_last"])),
+                ("プロキシRSI(2)", rsi_html(r["prsi_prev"], r["prsi_last"])),
+                ("現在値 (理論買値)", price_txt),
+                ("判定", status)]
+    body = "".join(f'<div class="row"><div class="lab">{k}</div><div class="val">{v}</div></div>'
+                   for k, v in rows)
+    return (f'<div class="card" style="border-left-color:{BAR[kind]}">'
+            f'<div class="name">{r["code"]} {r["name"]}</div>{body}</div>')
+
+
+CSS = """
+<style>
+.card{border-left:6px solid #888;border-bottom:1px solid rgba(128,128,128,.35);
+      border-radius:4px;background:rgba(128,128,128,.07);padding:10px 12px;margin:12px 0}
+.card .name{font-weight:700;font-size:1.15rem;margin-bottom:6px}
+.card .row{display:grid;grid-template-columns:9.5em 1fr;gap:8px;padding:4px 0}
+.card .lab{opacity:.65}
+.card .val{word-break:break-word}
+</style>
+"""
+
+
+def main():
+    st.set_page_config(page_title="TPS監視ボード", page_icon="📊", layout="centered")
+    st.markdown(CSS, unsafe_allow_html=True)
+    st.title("TPS監視ボード")
+    st.caption("2期RSIが2日連続で25未満で新規買い、70以上で売却。200日線はプロキシETFで判定(確定終値のみ)")
+
+    if st.button("最新データ更新", use_container_width=True):
+        fetch_all.clear()
+        st.rerun()
+
+    symbols = tuple(sorted({f"{p[0]}.T" for p in PAIRS} | {f"{p[2]}.T" for p in PAIRS}))
+    with st.spinner("データ取得中…"):
+        raw = fetch_all(symbols)
+    if not raw:
+        fetch_all.clear()  # 全滅のときは結果を保持しない
+    data = drop_provisional(raw)
+
+    results = [analyze(p, data) for p in PAIRS]
+    dates = [r["last_date"] for r in results if r["last_date"] is not None]
+    if dates:
+        d = max(dates)
+        wd = "月火水木金土日"[d.weekday()]
+        st.caption(f"最終データ日: {d.month}/{d.day}({wd}) 終値(確定値のみで判定)")
+    else:
+        st.caption("データを取得できませんでした。少し待って「最新データ更新」を押してください。")
+
+    st.subheader("今日のアクション")
+    acts = sorted([r for r in results if r["kind"] in ("sell", "add", "new")],
+                  key=lambda r: ORDER[r["kind"]])
+    if acts:
+        st.markdown("\n".join(f'- {ICON[r["kind"]]} {r["text"]}: {r["code"]} {r["name"]}'
+                              for r in acts))
+    else:
+        st.markdown("本日のシグナルなし")
+
+    st.subheader("全20銘柄 TPS監視ボード")
+    for r in sorted(results, key=lambda r: ORDER[r["kind"]]):  # 同じ状態内は元の順
+        st.markdown(card_html(r), unsafe_allow_html=True)
+
+
+if __name__ == "__main__":
+    main()
