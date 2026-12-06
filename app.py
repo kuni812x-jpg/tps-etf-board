@@ -58,13 +58,20 @@ JST = ZoneInfo("Asia/Tokyo")
 
 
 # ---------------------------------------------------------------- 計算
-def rsi2(close: pd.Series) -> pd.Series:
-    """2期RSI(Wilder平滑化。TradingViewと同じ ewm(alpha=1/2, adjust=False))"""
+def rsi2(close: pd.Series, mode: str = "ispeed") -> pd.Series:
+    """2期RSI
+    mode="ispeed": 直近2日の上げ幅・下げ幅の単純平均(iSpeed型)
+    mode="wilder": Wilder平滑化 ewm(alpha=1/2, adjust=False)(TradingView型)
+    """
     d = close.diff()
     gain = d.clip(lower=0)
     loss = (-d).clip(lower=0)
-    ag = gain.ewm(alpha=0.5, adjust=False).mean()
-    al = loss.ewm(alpha=0.5, adjust=False).mean()
+    if mode == "wilder":
+        ag = gain.ewm(alpha=0.5, adjust=False).mean()
+        al = loss.ewm(alpha=0.5, adjust=False).mean()
+    else:
+        ag = gain.rolling(2).mean()
+        al = loss.rolling(2).mean()
     out = 100 - 100 / (1 + ag / al)
     out = out.where(al != 0, 100.0)
     out = out.where(~((ag == 0) & (al == 0)), 50.0)
@@ -104,7 +111,7 @@ def simulate(close: pd.Series, rsi: pd.Series, ok: pd.Series) -> dict:
     return res
 
 
-def analyze(pair, data: dict) -> dict:
+def analyze(pair, data: dict, mode: str = "ispeed") -> dict:
     code, name, pcode, pname = pair
     out = {"code": code, "name": name, "pcode": pcode, "pname": pname,
            "kind": "nodata", "text": "データなし", "prox": "-", "last_date": None}
@@ -113,7 +120,7 @@ def analyze(pair, data: dict) -> dict:
         if c is None or len(c) < 3:
             return out
         p = data.get(f"{pcode}.T")
-        rsi = rsi2(c)
+        rsi = rsi2(c, mode)
 
         prox = "-"
         if p is not None and len(p) >= 2:
@@ -122,7 +129,7 @@ def analyze(pair, data: dict) -> dict:
             ok = okp.reindex(c.index, method="ffill").fillna(False).astype(bool)
             if pd.notna(sma.iloc[-1]):
                 prox = "OK" if bool(okp.iloc[-1]) else "NG"
-            prsi = rsi2(p)
+            prsi = rsi2(p, mode)
             out["prsi_prev"], out["prsi_last"] = prsi.iloc[-2], prsi.iloc[-1]
         else:
             ok = pd.Series(False, index=c.index)
@@ -260,6 +267,13 @@ def main():
         fetch_all.clear()
         st.rerun()
 
+    mode_label = st.radio(
+        "RSI(2)の計算方式",
+        ["iSpeed型(直近2日の単純平均)", "Wilder型(TradingView)"],
+        horizontal=True,
+    )
+    mode = "wilder" if mode_label.startswith("Wilder") else "ispeed"
+
     symbols = tuple(sorted({f"{p[0]}.T" for p in pairs} | {f"{p[2]}.T" for p in pairs}))
     with st.spinner("データ取得中…"):
         raw = fetch_all(symbols)
@@ -267,7 +281,7 @@ def main():
         fetch_all.clear()  # 全滅のときは結果を保持しない
     data = drop_provisional(raw)
 
-    results = [analyze(p, data) for p in pairs]
+    results = [analyze(p, data, mode) for p in pairs]
     dates = [r["last_date"] for r in results if r["last_date"] is not None]
     if dates:
         d = max(dates)
