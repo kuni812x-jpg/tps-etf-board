@@ -8,7 +8,7 @@
   ⑥ 2期RSIが70以上で売り(サイクル完了)
 上場日から日足を順に回し、ルール通りに売買した場合の理論買値を自動で復元する。
 """
-from datetime import datetime, time as dtime
+from datetime import date, datetime, time as dtime
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -16,44 +16,45 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-# (売買コード, 名称, プロキシコード, プロキシ名称)
+# (売買コード, 名称, プロキシコード, プロキシ名称, 上場日)
+# 売買対象は iシェアーズ 日本株 トップ10 ETF (MSCI) シリーズ。プロキシは業種別ETF(1617〜1633)
 PAIRS = [
-    ("690A", "食品・飲料", "1617", "食品"),
-    ("691A", "エネルギー・資源", "1618", "エネルギー資源"),
-    ("692A", "建設", "1619", "建設・資材"),
-    ("693A", "化学・素材・ガラス", "1620", "素材・化学"),
-    ("694A", "医薬品", "1621", "医薬品"),
-    ("695A", "自動車", "1622", "自動車・輸送機"),
-    ("696A", "鉄鋼・非鉄金属", "1623", "鉄鋼・非鉄"),
-    ("697A", "産業機械", "1624", "機械"),
-    ("698A", "重機・造船", "1624", "機械"),
-    ("699A", "電子部品・精密機器", "1625", "電機・精密"),
-    ("700A", "半導体", "1625", "電機・精密"),
-    ("701A", "情報通信・サービス", "1626", "情報通信・サービスその他"),
-    ("702A", "ゲーム・エンタメ", "1626", "情報通信・サービスその他"),
-    ("703A", "電気・ガス", "1627", "電力・ガス"),
-    ("704A", "運輸・物流", "1628", "運輸・物流"),
-    ("705A", "総合商社・卸売", "1629", "商社・卸売"),
-    ("706A", "小売", "1630", "小売"),
-    ("707A", "都市銀行", "1631", "銀行"),
-    ("708A", "保険・証券・その他金融", "1632", "金融(除く銀行)"),
-    ("709A", "不動産", "1633", "不動産"),
+    ("690A", "半導体メーカー", "1625", "電機・精密", "2026-12-10"),
+    ("691A", "半導体製造装置", "1625", "電機・精密", "2026-12-10"),
+    ("692A", "電子部品・精密機器", "1625", "電機・精密", "2026-12-10"),
+    ("693A", "通信サービス", "1626", "情報通信・サービスその他", "2026-12-17"),
+    ("694A", "ゲーム・エンタメ", "1626", "情報通信・サービスその他", "2026-12-17"),
+    ("695A", "家電", "1625", "電機・精密", "2026-12-17"),
+    ("696A", "産業機械・重工", "1624", "機械", "2026-12-10"),
+    ("697A", "電気設備", "1623", "鉄鋼・非鉄", "2026-12-10"),
+    ("698A", "自動車・部品", "1622", "自動車・輸送機", "2026-12-17"),
+    ("699A", "化学", "1620", "素材・化学", "2026-12-17"),
+    ("700A", "金属・鉱業", "1623", "鉄鋼・非鉄", "2026-12-17"),
+    ("701A", "都市銀行", "1631", "銀行", "2026-12-10"),
+    ("702A", "地方銀行", "1631", "銀行", "2026-12-10"),
+    ("703A", "保険会社", "1632", "金融(除く銀行)", "2026-12-10"),
+    ("704A", "商社", "1629", "商社・卸売", "2026-12-10"),
+    ("705A", "食品・日用品", "1617", "食品", "2026-12-17"),
+    ("706A", "医療機器・サービス", "1625", "電機・精密", "2026-12-17"),
+    ("707A", "医薬品", "1621", "医薬品", "2026-12-17"),
+    ("708A", "電力・ガス", "1627", "電力・ガス", "2026-12-17"),
+    ("709A", "エネルギー", "1618", "エネルギー資源", "2026-12-10"),
 ]
 
 # 確認用: 既に上場している右側のETF(1617〜1633)を、そのまま売買対象にする
 TEST_PAIRS, _seen = [], set()
-for _, _, _pc, _pn in PAIRS:
-    if _pc not in _seen:
-        _seen.add(_pc)
-        TEST_PAIRS.append((_pc, _pn, _pc, _pn))
+for _p in PAIRS:
+    if _p[2] not in _seen:
+        _seen.add(_p[2])
+        TEST_PAIRS.append((_p[2], _p[3], _p[2], _p[3]))
 
 CUM = {1: 10, 2: 30, 3: 60, 4: 100}  # 累計の買い比率(%)
 ADD = {2: 20, 3: 30, 4: 40}          # 追加買いの段階ごとの比率(%)
-ORDER = {"sell": 0, "add": 1, "new": 2, "reach": 3, "wait": 4, "skip": 5, "nodata": 6}
+ORDER = {"sell": 0, "add": 1, "new": 2, "reach": 3, "wait": 4, "young": 5, "skip": 6, "nodata": 7}
 ICON = {"sell": "🔴", "add": "🟢", "new": "🟢", "reach": "🟡",
-        "wait": "⚪", "skip": "⬜", "nodata": "⬜"}
+        "wait": "⚪", "young": "⏳", "skip": "⬜", "nodata": "⬜"}
 BAR = {"sell": "#e53935", "add": "#43a047", "new": "#43a047", "reach": "#fbc02d",
-       "wait": "#b0bec5", "skip": "#757575", "nodata": "#757575"}
+       "wait": "#b0bec5", "young": "#64b5f6", "skip": "#757575", "nodata": "#757575"}
 JST = ZoneInfo("Asia/Tokyo")
 
 
@@ -112,40 +113,52 @@ def simulate(close: pd.Series, rsi: pd.Series, ok: pd.Series) -> dict:
 
 
 def analyze(pair, data: dict, mode: str = "ispeed") -> dict:
-    code, name, pcode, pname = pair
+    code, name, pcode, pname = pair[:4]
+    listed = date.fromisoformat(pair[4]) if len(pair) > 4 and pair[4] else None
     out = {"code": code, "name": name, "pcode": pcode, "pname": pname,
-           "kind": "nodata", "text": "データなし", "prox": "-", "last_date": None}
+           "kind": "nodata", "text": "データなし", "prox": "-", "last_date": None,
+           "price": None, "ref": None, "dev": None, "cum": 0,
+           "rsi_prev": np.nan, "rsi_last": np.nan,
+           "prsi_prev": np.nan, "prsi_last": np.nan}
     try:
-        c = data.get(f"{code}.T")
-        if c is None or len(c) < 3:
-            return out
         p = data.get(f"{pcode}.T")
-        rsi = rsi2(c, mode)
-
-        prox = "-"
         if p is not None and len(p) >= 2:
             sma = p.rolling(200).mean()
             okp = (p > sma) & sma.notna()
-            ok = okp.reindex(c.index, method="ffill").fillna(False).astype(bool)
             if pd.notna(sma.iloc[-1]):
-                prox = "OK" if bool(okp.iloc[-1]) else "NG"
+                out["prox"] = "OK" if bool(okp.iloc[-1]) else "NG"
             prsi = rsi2(p, mode)
             out["prsi_prev"], out["prsi_last"] = prsi.iloc[-2], prsi.iloc[-1]
+
+        c = data.get(f"{code}.T")
+        n = 0 if c is None else len(c)
+        if n == 0:
+            if listed and datetime.now(JST).date() < listed:
+                out["text"] = f"未上場 ({listed.month}/{listed.day}上場予定)"
+            return out
+
+        out["price"] = float(c.iloc[-1])
+        out["last_date"] = c.index[-1]
+        if n < 3:  # RSI(2)の算出には終値が3日分必要
+            out.update({"kind": "young",
+                        "text": f"上場直後 (データ{n}日分・あと{3 - n}日でRSI算出)"})
+            return out
+
+        rsi = rsi2(c, mode)
+        if p is not None and len(p) >= 2:
+            ok = okp.reindex(c.index, method="ffill").fillna(False).astype(bool)
         else:
             ok = pd.Series(False, index=c.index)
-            out["prsi_prev"] = out["prsi_last"] = np.nan
 
         res = simulate(c, rsi, ok)
-        if res["kind"] == "skip" and prox == "-":
+        if res["kind"] == "skip" and out["prox"] == "-":
             res["text"] = "見送り (200日線データなし)"
-        price = float(c.iloc[-1])
+        price = out["price"]
         dev = None if not res["ref"] else (price / res["ref"] - 1) * 100
         out.update(res)
-        out.update({"prox": prox, "price": price, "dev": dev,
-                    "rsi_prev": rsi.iloc[-2], "rsi_last": rsi.iloc[-1],
-                    "last_date": c.index[-1]})
+        out.update({"dev": dev, "rsi_prev": rsi.iloc[-2], "rsi_last": rsi.iloc[-1]})
     except Exception:
-        out.update({"kind": "nodata", "text": "データなし", "last_date": None})
+        out.update({"kind": "nodata", "text": "データなし"})
     return out
 
 
@@ -215,23 +228,20 @@ def rsi_html(prev, last) -> str:
 def card_html(r: dict) -> str:
     kind = r["kind"]
     status = f'{ICON[kind]} {r["text"]}'
-    if kind == "nodata":
-        rows = [("200日線", f'{r["pcode"]} {r["pname"]} (-)'), ("銘柄RSI(2)", "-"),
-                ("プロキシRSI(2)", "-"), ("現在値 (理論買値)", "-"), ("判定", status)]
+    if r.get("cum"):
+        status += f' 累計{r["cum"]}%'
+    price, ref = r.get("price"), r.get("ref")
+    if price is None:
+        price_txt = "-"
+    elif ref:
+        price_txt = f'{fmt_price(price)} ({fmt_price(ref)}) {r["dev"]:+.1f}%'
     else:
-        ref = r.get("ref")
-        if ref:
-            dev = r.get("dev")
-            price_txt = f'{fmt_price(r["price"])} ({fmt_price(ref)}) {dev:+.1f}%'
-        else:
-            price_txt = f'{fmt_price(r["price"])} (-)'
-        if r.get("cum"):
-            status += f' 累計{r["cum"]}%'
-        rows = [("200日線", f'{r["pcode"]} {r["pname"]} ({r["prox"]})'),
-                ("銘柄RSI(2)", rsi_html(r["rsi_prev"], r["rsi_last"])),
-                ("プロキシRSI(2)", rsi_html(r["prsi_prev"], r["prsi_last"])),
-                ("現在値 (理論買値)", price_txt),
-                ("判定", status)]
+        price_txt = f'{fmt_price(price)} (-)'
+    rows = [("200日線", f'{r["pcode"]} {r["pname"]} ({r["prox"]})'),
+            ("銘柄RSI(2)", rsi_html(r["rsi_prev"], r["rsi_last"])),
+            ("プロキシRSI(2)", rsi_html(r["prsi_prev"], r["prsi_last"])),
+            ("現在値 (理論買値)", price_txt),
+            ("判定", status)]
     body = "".join(f'<div class="row"><div class="lab">{k}</div><div class="val">{v}</div></div>'
                    for k, v in rows)
     return (f'<div class="card" style="border-left-color:{BAR[kind]}">'
